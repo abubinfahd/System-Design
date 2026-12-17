@@ -9,8 +9,11 @@ Redis caching layer implementing:
 """
 
 import json
+import random
+import threading
 import time
 import logging
+from collections import OrderedDict
 from datetime import datetime, timezone
 import redis
 from app.core.config import settings
@@ -56,8 +59,9 @@ def close_redis() -> None:
         _redis_client = None
 
 
-# ── L1 In-Process Cache ────────────────────────────────────
-_l1_cache: dict[str, dict] = {}
+# ── L1 In-Process Cache (Thread-Safe LRU) ──────────────────
+_l1_cache: OrderedDict[str, dict] = OrderedDict()
+_l1_lock = threading.Lock()
 
 
 def _remaining_ttl(expires_at: datetime | None) -> int | None:
@@ -85,40 +89,45 @@ def _parse_cached_payload(raw: str) -> tuple[str, datetime | None]:
 
 
 def _l1_get(short_code: str) -> str | None:
-    """Check L1 in-process cache. Returns URL or None."""
-    entry = _l1_cache.get(short_code)
-    if entry and time.time() < entry["expires"]:
-        rem = _remaining_ttl(entry.get("expires_at"))
-        if rem is None or rem > 0:
-            logger.debug("L1 cache HIT for %s", short_code)
-            return entry["url"]
-    if entry:
-        # Expired — remove it
-        _l1_cache.pop(short_code, None)
+    """Thread-safe L1 in-process LRU cache lookup. Returns URL or None."""
+    with _l1_lock:
+        entry = _l1_cache.get(short_code)
+        if entry and time.time() < entry["expires"]:
+            rem = _remaining_ttl(entry.get("expires_at"))
+            if rem is None or rem > 0:
+                _l1_cache.move_to_end(short_code)
+                logger.debug("L1 cache HIT for %s", short_code)
+                return entry["url"]
+        if entry:
+            # Expired — remove it
+            _l1_cache.pop(short_code, None)
     return None
 
 
 def _l1_set(short_code: str, url: str, expires_at: datetime | None = None) -> None:
-    """Store in L1 cache with TTL capped by expires_at. Evicts oldest if full."""
+    """Thread-safe L1 LRU store with TTL capped by expires_at."""
     rem = _remaining_ttl(expires_at)
-    if rem is not None and rem <= 0:
-        _l1_cache.pop(short_code, None)
-        return
-    ttl = min(L1_TTL, rem) if rem is not None else L1_TTL
-    if len(_l1_cache) >= L1_MAX_SIZE:
-        # Simple eviction: remove the oldest entry
-        oldest_key = next(iter(_l1_cache))
-        _l1_cache.pop(oldest_key, None)
-    _l1_cache[short_code] = {
-        "url": url,
-        "expires": time.time() + ttl,
-        "expires_at": expires_at,
-    }
+    with _l1_lock:
+        if rem is not None and rem <= 0:
+            _l1_cache.pop(short_code, None)
+            return
+        ttl = min(L1_TTL, rem) if rem is not None else L1_TTL
+        if short_code in _l1_cache:
+            _l1_cache.move_to_end(short_code)
+        elif len(_l1_cache) >= L1_MAX_SIZE:
+            # Evict least-recently-used entry
+            _l1_cache.popitem(last=False)
+        _l1_cache[short_code] = {
+            "url": url,
+            "expires": time.time() + ttl,
+            "expires_at": expires_at,
+        }
 
 
 def _l1_delete(short_code: str) -> None:
-    """Remove from L1 cache."""
-    _l1_cache.pop(short_code, None)
+    """Thread-safe removal from L1 cache."""
+    with _l1_lock:
+        _l1_cache.pop(short_code, None)
 
 
 # ── Cache-Aside with Stampede Protection ───────────────────
@@ -160,19 +169,20 @@ def get_cached_url(short_code: str) -> str | None:
         lock_acquired = _redis_client.set(lock_key, "1", nx=True, ex=LOCK_TTL)
 
         if not lock_acquired:
-            # Another request is fetching from DB — wait briefly and retry Redis
-            logger.debug("Stampede lock held for %s — waiting 50ms", short_code)
-            time.sleep(0.05)
-            cached = _redis_client.get(f"url:{short_code}")
-            if cached:
-                long_url, expires_at = _parse_cached_payload(cached)
-                rem = _remaining_ttl(expires_at)
-                if rem is not None and rem <= 0:
-                    _redis_client.delete(f"url:{short_code}")
-                    _l1_delete(short_code)
-                    return None
-                _l1_set(short_code, long_url, expires_at)
-                return long_url
+            # Another request is fetching from DB — poll Redis briefly with jitter
+            logger.debug("Stampede lock held for %s — waiting with backoff", short_code)
+            for _ in range(3):
+                time.sleep(random.uniform(0.03, 0.05))
+                cached = _redis_client.get(f"url:{short_code}")
+                if cached:
+                    long_url, expires_at = _parse_cached_payload(cached)
+                    rem = _remaining_ttl(expires_at)
+                    if rem is not None and rem <= 0:
+                        _redis_client.delete(f"url:{short_code}")
+                        _l1_delete(short_code)
+                        return None
+                    _l1_set(short_code, long_url, expires_at)
+                    return long_url
 
         # Return None — caller will fetch from DB and call set_cached_url()
         return None
