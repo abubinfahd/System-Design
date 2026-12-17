@@ -23,3 +23,6 @@ Thumbs.db
 # Database
 *.db
 *.sqlite3
+
+# Personal Interview Notes
+SYSTEM_DESIGN_INTERVIEW_BN.md

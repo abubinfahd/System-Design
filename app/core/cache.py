@@ -221,3 +221,36 @@ def is_redis_available() -> bool:
         return True
     except Exception:
         return False
+
+
+_RELEASE_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
+
+
+def acquire_distributed_lock(key: str, token: str, ttl: int = 55) -> bool:
+    """
+    Acquire a Redis distributed lock with an owner token.
+    Returns True if acquired or if Redis is unavailable (caller relies on DB-level locking).
+    """
+    if not _redis_client:
+        return True
+    try:
+        return bool(_redis_client.set(key, token, nx=True, ex=ttl))
+    except Exception as e:
+        logger.warning("Redis lock acquire failed for %s: %s", key, e)
+        return True
+
+
+def release_distributed_lock(key: str, token: str) -> None:
+    """Safely release a Redis distributed lock only if we still own it."""
+    if not _redis_client:
+        return
+    try:
+        _redis_client.eval(_RELEASE_LOCK_LUA, 1, key, token)
+    except Exception as e:
+        logger.warning("Redis lock release failed for %s: %s", key, e)

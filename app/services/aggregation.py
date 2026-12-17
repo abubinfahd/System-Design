@@ -7,95 +7,164 @@ click_events table and periodically aggregated here.
 
 Pattern from Milestone 4: Hybrid Write Pattern
 - Redirect path: INSERT into click_events (fast, no lock)
-- This job: UPDATE urls.click_count (batched, off the hot path)
+- This job: Atomic batch claim + UPDATE urls.click_count (off the hot path)
 """
 
 import asyncio
 import logging
-from sqlalchemy import text
+import uuid
+from collections import Counter
+from sqlalchemy import text, bindparam
 from app.db.database import SessionLocal
+from app.core.cache import acquire_distributed_lock, release_distributed_lock
 
 logger = logging.getLogger("url_shortener.aggregation")
 
 AGGREGATION_INTERVAL = 60  # seconds
+AGGREGATION_LOCK_KEY = "lock:click_aggregation"
+AGGREGATION_LOCK_TTL = 55  # seconds (< interval so next cycle can run)
+BATCH_SIZE = 5000
 
 
 async def run_aggregation_loop():
     """
     Background task that aggregates click_events every 60 seconds.
-
-    Steps:
-    1. SELECT unprocessed click_events grouped by short_code
-    2. UPDATE urls.click_count with the new counts
-    3. Mark processed click_events as processed = TRUE
+    Runs the synchronous DB work in a worker thread so the event loop stays non-blocking.
     """
     logger.info("🔄 Click aggregation background job started (interval=%ds)", AGGREGATION_INTERVAL)
 
     while True:
         try:
             await asyncio.sleep(AGGREGATION_INTERVAL)
-            aggregate_clicks()
+            await asyncio.to_thread(aggregate_clicks)
         except asyncio.CancelledError:
             logger.info("Aggregation job cancelled — shutting down")
             break
         except Exception as e:
             logger.error("Aggregation job error: %s", e, exc_info=True)
-            # Don't crash the loop — wait and retry
             await asyncio.sleep(AGGREGATION_INTERVAL)
+
+
+def _aggregate_batch_postgres(db) -> tuple[int, int]:
+    """
+    Atomically claim up to BATCH_SIZE unprocessed click_events using
+    FOR UPDATE SKIP LOCKED and update urls.click_count in one SQL statement.
+    Returns (rows_claimed, unique_short_codes_updated).
+    """
+    result = db.execute(
+        text("""
+            WITH claimed AS (
+                UPDATE click_events
+                SET processed = TRUE
+                WHERE id IN (
+                    SELECT id
+                    FROM click_events
+                    WHERE processed = FALSE
+                    ORDER BY id
+                    LIMIT :batch_size
+                    FOR UPDATE SKIP LOCKED
+                )
+                RETURNING short_code
+            ),
+            counts AS (
+                SELECT short_code, COUNT(*) AS new_clicks
+                FROM claimed
+                GROUP BY short_code
+            ),
+            updated AS (
+                UPDATE urls u
+                SET click_count = u.click_count + c.new_clicks
+                FROM counts c
+                WHERE u.short_code = c.short_code
+                RETURNING c.short_code, c.new_clicks
+            )
+            SELECT
+                (SELECT COUNT(*) FROM claimed) AS total_claimed,
+                (SELECT COUNT(*) FROM updated) AS codes_updated
+        """),
+        {"batch_size": BATCH_SIZE},
+    )
+    row = result.fetchone()
+    return (row[0] or 0, row[1] or 0) if row else (0, 0)
+
+
+def _aggregate_batch_generic(db) -> tuple[int, int]:
+    """
+    Fallback for non-PostgreSQL dialects (e.g. SQLite in local dev).
+    Claims exact row IDs so concurrent inserts between SELECT and UPDATE are never lost.
+    """
+    rows = db.execute(
+        text("""
+            SELECT id, short_code
+            FROM click_events
+            WHERE processed = FALSE
+            ORDER BY id
+            LIMIT :batch_size
+        """),
+        {"batch_size": BATCH_SIZE},
+    ).fetchall()
+
+    if not rows:
+        return 0, 0
+
+    claimed_ids = [r[0] for r in rows]
+    counts = Counter(r[1] for r in rows)
+
+    db.execute(
+        text("UPDATE click_events SET processed = TRUE WHERE id IN :ids AND processed = FALSE")
+        .bindparams(bindparam("ids", expanding=True)),
+        {"ids": claimed_ids},
+    )
+
+    for short_code, new_clicks in counts.items():
+        db.execute(
+            text("UPDATE urls SET click_count = click_count + :new_clicks WHERE short_code = :code"),
+            {"new_clicks": new_clicks, "code": short_code},
+        )
+
+    return len(claimed_ids), len(counts)
 
 
 def aggregate_clicks():
     """
-    Synchronous aggregation function.
-    Groups unprocessed click_events by short_code and batch-updates urls.click_count.
+    Aggregate unprocessed click_events into urls.click_count.
+    Uses a Redis distributed lock to avoid redundant work across Gunicorn workers,
+    and atomic DB row-claiming to prevent double-counting and click loss.
     """
+    lock_token = str(uuid.uuid4())
+    if not acquire_distributed_lock(AGGREGATION_LOCK_KEY, lock_token, ttl=AGGREGATION_LOCK_TTL):
+        logger.debug("Skipping aggregation — another worker holds the lock")
+        return
+
     db = SessionLocal()
     try:
-        # Step 1: Get unprocessed click counts per short_code
-        result = db.execute(text("""
-            SELECT short_code, COUNT(*) as new_clicks
-            FROM click_events
-            WHERE processed = FALSE
-            GROUP BY short_code
-        """))
+        is_postgres = db.bind is not None and db.bind.dialect.name == "postgresql"
+        batch_fn = _aggregate_batch_postgres if is_postgres else _aggregate_batch_generic
 
-        rows = result.fetchall()
+        total_claimed = 0
+        total_codes = 0
 
-        if not rows:
+        while True:
+            claimed, codes = batch_fn(db)
+            db.commit()
+
+            if claimed == 0:
+                break
+
+            total_claimed += claimed
+            total_codes += codes
+
+            if claimed < BATCH_SIZE:
+                break
+
+        if total_claimed > 0:
+            logger.info("✅ Aggregated %d clicks across %d short codes", total_claimed, total_codes)
+        else:
             logger.debug("No unprocessed click events to aggregate")
-            return
-
-        total_aggregated = 0
-
-        for row in rows:
-            short_code = row[0]
-            new_clicks = row[1]
-
-            # Step 2: Update pre-computed click_count on urls table
-            db.execute(text("""
-                UPDATE urls
-                SET click_count = click_count + :new_clicks
-                WHERE short_code = :code
-            """), {"new_clicks": new_clicks, "code": short_code})
-
-            # Step 3: Mark events as processed
-            db.execute(text("""
-                UPDATE click_events
-                SET processed = TRUE
-                WHERE short_code = :code AND processed = FALSE
-            """), {"code": short_code})
-
-            total_aggregated += new_clicks
-
-        db.commit()
-        logger.info(
-            "✅ Aggregated %d clicks across %d short codes",
-            total_aggregated,
-            len(rows)
-        )
 
     except Exception as e:
         db.rollback()
         logger.error("Aggregation failed: %s", e, exc_info=True)
     finally:
         db.close()
+        release_distributed_lock(AGGREGATION_LOCK_KEY, lock_token)
