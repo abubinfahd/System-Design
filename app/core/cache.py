@@ -318,3 +318,63 @@ def release_distributed_lock(key: str, token: str) -> None:
         _redis_client.eval(_RELEASE_LOCK_LUA, 1, key, token)
     except Exception as e:
         logger.warning("Redis lock release failed for %s: %s", key, e)
+
+
+# ── Buffered Click Counter (Off-Hot-Path Analytics) ─────────
+CLICK_BUFFER_KEY = "clicks:buffer"
+
+
+def buffer_click(short_code: str) -> bool:
+    """
+    Increment click counter in Redis hash (~0.3ms) instead of writing to Postgres
+    on the hot redirect path. Returns False if Redis is unavailable.
+    """
+    if not _redis_client:
+        return False
+    try:
+        _redis_client.hincrby(CLICK_BUFFER_KEY, short_code, 1)
+        return True
+    except Exception as e:
+        logger.warning("Redis click buffer failed for %s: %s", short_code, e)
+        return False
+
+
+def get_buffered_clicks(short_code: str) -> int:
+    """Return un-flushed click count for a short_code from Redis."""
+    if not _redis_client:
+        return 0
+    try:
+        val = _redis_client.hget(CLICK_BUFFER_KEY, short_code)
+        return int(val) if val else 0
+    except Exception:
+        return 0
+
+
+def pop_buffered_clicks() -> tuple[str | None, dict[str, int]]:
+    """
+    Atomically rename the Redis click buffer to a temporary key and read all counts.
+    Returns (temp_key, {short_code: count}). Caller must call delete_buffered_key(temp_key)
+    after committing to DB.
+    """
+    if not _redis_client:
+        return None, {}
+    temp_key = f"clicks:flushing:{int(time.time() * 1000)}"
+    try:
+        if not _redis_client.exists(CLICK_BUFFER_KEY):
+            return None, {}
+        _redis_client.rename(CLICK_BUFFER_KEY, temp_key)
+        raw = _redis_client.hgetall(temp_key)
+        return temp_key, {k: int(v) for k, v in raw.items() if int(v) > 0}
+    except Exception as e:
+        logger.warning("Failed to pop Redis click buffer: %s", e)
+        return None, {}
+
+
+def delete_buffered_key(temp_key: str | None) -> None:
+    """Delete temporary flushing key after DB commit succeeds."""
+    if not _redis_client or not temp_key:
+        return
+    try:
+        _redis_client.delete(temp_key)
+    except Exception as e:
+        logger.warning("Failed to delete temp click buffer %s: %s", temp_key, e)

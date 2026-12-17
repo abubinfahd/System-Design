@@ -16,7 +16,12 @@ import uuid
 from collections import Counter
 from sqlalchemy import text, bindparam
 from app.db.database import SessionLocal
-from app.core.cache import acquire_distributed_lock, release_distributed_lock
+from app.core.cache import (
+    acquire_distributed_lock,
+    release_distributed_lock,
+    pop_buffered_clicks,
+    delete_buffered_key,
+)
 
 logger = logging.getLogger("url_shortener.aggregation")
 
@@ -156,6 +161,19 @@ def aggregate_clicks():
 
             if claimed < BATCH_SIZE:
                 break
+
+        # Also flush any Redis-buffered clicks from the hot redirect path
+        temp_key, buffered = pop_buffered_clicks()
+        if buffered:
+            for short_code, new_clicks in buffered.items():
+                db.execute(
+                    text("UPDATE urls SET click_count = click_count + :new_clicks WHERE short_code = :code"),
+                    {"new_clicks": new_clicks, "code": short_code},
+                )
+            db.commit()
+            delete_buffered_key(temp_key)
+            total_claimed += sum(buffered.values())
+            total_codes += len(buffered)
 
         if total_claimed > 0:
             logger.info("✅ Aggregated %d clicks across %d short codes", total_claimed, total_codes)

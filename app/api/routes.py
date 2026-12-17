@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, status, Header
+from fastapi import APIRouter, BackgroundTasks, Depends, status, Header
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from app.db.database import get_db
@@ -61,9 +61,9 @@ def get_analytics_v1(short_code: str, db: Session = Depends(get_db)):
 # --- Root Redirect Endpoint (Hot Path) ---
 
 @router.get("/{short_code}", response_class=RedirectResponse)
-def redirect_to_url(short_code: str, db: Session = Depends(get_db)):
+def redirect_to_url(short_code: str, background_tasks: BackgroundTasks):
     """
-    Hot path redirect endpoint (no rate limiting).
+    Hot path redirect endpoint (no rate limiting, zero DB connection on cache hit).
     """
-    long_url = url_service.get_original_url(db, short_code)
+    long_url = url_service.get_original_url(short_code, background_tasks=background_tasks)
     return RedirectResponse(url=long_url, status_code=status.HTTP_302_FOUND)

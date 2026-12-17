@@ -14,9 +14,11 @@ import json
 import re
 import logging
 from datetime import datetime, timezone
+from fastapi import BackgroundTasks
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from app.db import models
+from app.db.database import SessionLocal
 from app.schemas import schemas
 from app.core.errors import APIException
 from app.core.config import settings
@@ -161,48 +163,63 @@ def create_short_url(db: Session, url_in: schemas.URLCreate, idempotency_key: st
         raise APIException(status_code=500, code="INTERNAL_SERVER_ERROR", message=str(e))
 
 
-def get_original_url(db: Session, short_code: str) -> str:
+def get_original_url(short_code: str, background_tasks: BackgroundTasks | None = None) -> str:
     """
     Redirect lookup — the hot path.
 
-    Flow (M5 Cache-Aside):
-    1. Check L1 cache → L2 Redis cache
-    2. On cache miss → query Postgres → populate cache
+    Flow (M5 Cache-Aside + Non-blocking Click Tracking):
+    1. Check L1 cache → L2 Redis cache (zero DB connection on hit!)
+    2. On cache miss → lazily open DB session → query Postgres → populate cache
     3. Check expiration
-    4. Track click in click_events (M4 — independent write, no FK contention)
+    4. Track click via Redis buffer (fast) or BackgroundTasks fallback (off hot path)
     """
-    # Step 1: Check cache (L1 → L2)
+    # Step 1: Check cache (L1 → L2) — no DB session opened yet
     cached_url = cache.get_cached_url(short_code)
 
     if cached_url:
-        # Cache hit — still need to check the DB for expiration on first access
-        # For performance, we trust the cache and check expiration separately
-        _track_click(db, short_code)
+        _track_click_async(short_code, background_tasks)
         return cached_url
 
-    # Step 2: Cache miss — query Postgres
-    db_url = db.query(models.URL).filter(models.URL.short_code == short_code).first()
-    if not db_url:
-        raise APIException(status_code=404, code="NOT_FOUND", message="URL not found")
+    # Step 2: Cache miss — lazily acquire DB session
+    db = SessionLocal()
+    try:
+        db_url = db.query(models.URL).filter(models.URL.short_code == short_code).first()
+        if not db_url:
+            raise APIException(status_code=404, code="NOT_FOUND", message="URL not found")
 
-    if is_expired(db_url.expires_at):
-        raise APIException(status_code=410, code="EXPIRED", message="The short URL has expired")
+        if is_expired(db_url.expires_at):
+            raise APIException(status_code=410, code="EXPIRED", message="The short URL has expired")
 
-    # Step 3: Populate cache
-    cache.set_cached_url(short_code, db_url.long_url, expires_at=db_url.expires_at)
+        # Step 3: Populate cache
+        cache.set_cached_url(short_code, db_url.long_url, expires_at=db_url.expires_at)
 
-    # Step 4: Track the click
-    _track_click(db, short_code)
+        long_url = db_url.long_url
+    finally:
+        db.close()
 
-    return db_url.long_url
+    # Step 4: Track the click off the hot path
+    _track_click_async(short_code, background_tasks)
+
+    return long_url
 
 
-def _track_click(db: Session, short_code: str) -> None:
+def _track_click_async(short_code: str, background_tasks: BackgroundTasks | None = None) -> None:
     """
-    Record a click event in the click_events table.
-    Independent INSERT — no FK, no lock contention on the urls table.
-    The background aggregation job will batch-update urls.click_count.
+    Record a click without blocking the redirect response:
+    - Primary: increment Redis hash buffer (~0.3ms)
+    - Fallback (if Redis is down): schedule DB insert in FastAPI BackgroundTasks
     """
+    if cache.buffer_click(short_code):
+        return
+    if background_tasks is not None:
+        background_tasks.add_task(_track_click_db, short_code)
+    else:
+        _track_click_db(short_code)
+
+
+def _track_click_db(short_code: str) -> None:
+    """Persist a click event to click_events using a dedicated short-lived session."""
+    db = SessionLocal()
     try:
         click_event = models.ClickEvent(short_code=short_code)
         db.add(click_event)
@@ -211,6 +228,8 @@ def _track_click(db: Session, short_code: str) -> None:
         db.rollback()
         # Click tracking failure should not break the redirect
         logger.warning("Click tracking failed for %s: %s", short_code, e)
+    finally:
+        db.close()
 
 
 def get_analytics(db: Session, short_code: str) -> dict:
@@ -232,8 +251,9 @@ def get_analytics(db: Session, short_code: str) -> dict:
         WHERE short_code = :code AND processed = FALSE
     """), {"code": short_code})
     recent_clicks = recent_result.scalar() or 0
+    buffered_clicks = cache.get_buffered_clicks(short_code)
 
-    total_clicks = aggregated_count + recent_clicks
+    total_clicks = aggregated_count + recent_clicks + buffered_clicks
 
     return {
         "short_code": short_code,
