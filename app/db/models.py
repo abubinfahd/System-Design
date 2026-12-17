@@ -1,4 +1,4 @@
-from sqlalchemy import Column, BigInteger, String, DateTime, Boolean, Index
+from sqlalchemy import Column, BigInteger, String, DateTime, Boolean, Index, text
 from datetime import datetime, timezone
 from app.db.database import Base
 
@@ -30,7 +30,11 @@ class ClickEvent(Base):
     __table_args__ = (
         Index("idx_click_events_short_code", "short_code"),
         Index("idx_click_events_created_at", "created_at"),
-        Index("idx_click_events_processed", "processed"),
+        Index(
+            "idx_click_events_unprocessed_code",
+            "short_code",
+            postgresql_where=text("processed = false"),
+        ),
     )
 
 

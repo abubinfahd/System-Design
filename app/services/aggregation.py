@@ -14,6 +14,7 @@ import asyncio
 import logging
 import uuid
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import text, bindparam
 from app.db.database import SessionLocal
 from app.core.cache import (
@@ -29,6 +30,7 @@ AGGREGATION_INTERVAL = 60  # seconds
 AGGREGATION_LOCK_KEY = "lock:click_aggregation"
 AGGREGATION_LOCK_TTL = 55  # seconds (< interval so next cycle can run)
 BATCH_SIZE = 5000
+EVENT_RETENTION_DAYS = 7  # prune processed click_events older than 7 days
 
 
 async def run_aggregation_loop():
@@ -130,6 +132,36 @@ def _aggregate_batch_generic(db) -> tuple[int, int]:
     return len(claimed_ids), len(counts)
 
 
+def _prune_old_processed_events(db) -> int:
+    """
+    Delete processed click_events older than EVENT_RETENTION_DAYS in a bounded batch
+    to prevent unbounded table and index growth.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=EVENT_RETENTION_DAYS)
+    is_postgres = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if is_postgres:
+        result = db.execute(
+            text("""
+                DELETE FROM click_events
+                WHERE id IN (
+                    SELECT id FROM click_events
+                    WHERE processed = TRUE AND created_at < :cutoff
+                    LIMIT :batch_size
+                )
+            """),
+            {"cutoff": cutoff.replace(tzinfo=None), "batch_size": BATCH_SIZE},
+        )
+    else:
+        result = db.execute(
+            text("""
+                DELETE FROM click_events
+                WHERE processed = TRUE AND created_at < :cutoff
+            """),
+            {"cutoff": cutoff.replace(tzinfo=None)},
+        )
+    return result.rowcount or 0
+
+
 def aggregate_clicks():
     """
     Aggregate unprocessed click_events into urls.click_count.
@@ -179,6 +211,12 @@ def aggregate_clicks():
             logger.info("✅ Aggregated %d clicks across %d short codes", total_claimed, total_codes)
         else:
             logger.debug("No unprocessed click events to aggregate")
+
+        # Prune old processed events to keep click_events table bounded
+        pruned = _prune_old_processed_events(db)
+        if pruned > 0:
+            db.commit()
+            logger.info("🧹 Pruned %d processed click_events older than %d days", pruned, EVENT_RETENTION_DAYS)
 
     except Exception as e:
         db.rollback()
