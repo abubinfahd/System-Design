@@ -40,6 +40,8 @@ class URLCreate(BaseModel):
     def validate_custom_alias(cls, v: str | None) -> str | None:
         if v is None:
             return v
+        if not (1 <= len(v) <= 10):
+            raise ValueError("Custom alias must be between 1 and 10 characters")
         if not re.match(r"^[a-zA-Z0-9_-]+$", v):
             raise ValueError("Custom alias must match [a-zA-Z0-9_-] only")
         return v

@@ -85,9 +85,13 @@ def create_short_url(db: Session, url_in: schemas.URLCreate, idempotency_key: st
             return json.loads(existing_key.response_body)
 
     # 2. Check custom alias if provided
-    if url_in.custom_alias:
-        if not re.match(r"^[a-zA-Z0-9_-]+$", url_in.custom_alias):
-            raise APIException(status_code=400, code="INVALID_ALIAS", message="Custom alias must match [a-zA-Z0-9_-] only")
+    if url_in.custom_alias is not None:
+        if not (1 <= len(url_in.custom_alias) <= 10) or not re.match(r"^[a-zA-Z0-9_-]+$", url_in.custom_alias):
+            raise APIException(
+                status_code=400,
+                code="INVALID_ALIAS",
+                message="Custom alias must be 1-10 characters matching [a-zA-Z0-9_-] only",
+            )
 
         # Check if alias is already taken (either as a short code or custom alias)
         existing = db.query(models.URL).filter(
@@ -111,11 +115,16 @@ def create_short_url(db: Session, url_in: schemas.URLCreate, idempotency_key: st
         db.add(db_url)
         db.flush()  # Obtain the autoincrement ID without committing
 
-        # 4. Set short code
+        # 4. Set short code (skip any code already claimed by an earlier custom_alias)
         if url_in.custom_alias:
             db_url.short_code = url_in.custom_alias
         else:
-            db_url.short_code = encode_base62(db_url.id)
+            candidate_num = db_url.id
+            candidate = encode_base62(candidate_num)
+            while db.query(models.URL.id).filter(models.URL.short_code == candidate).first():
+                candidate_num += 1
+                candidate = encode_base62(candidate_num)
+            db_url.short_code = candidate
 
         # Build response representation
         base_url = settings.BASE_URL.rstrip("/")

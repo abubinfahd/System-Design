@@ -60,10 +60,14 @@ def register_exception_handlers(app):
         errors = exc.errors()
         # Check if validation error is for URL
         is_url_error = any("long_url" in err.get("loc", []) for err in errors)
-        
+        is_alias_error = any("custom_alias" in err.get("loc", []) for err in errors)
+
         if is_url_error:
             code = "INVALID_URL"
             message = "The provided URL is not valid"
+        elif is_alias_error:
+            code = "INVALID_ALIAS"
+            message = errors[0].get("msg", "Invalid custom alias")
         else:
             code = "INVALID_INPUT"
             # Get the first error message
