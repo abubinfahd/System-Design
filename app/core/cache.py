@@ -8,8 +8,10 @@ Redis caching layer implementing:
 - Cache invalidation (delete on update)
 """
 
+import json
 import time
 import logging
+from datetime import datetime, timezone
 import redis
 from app.core.config import settings
 
@@ -58,25 +60,60 @@ def close_redis() -> None:
 _l1_cache: dict[str, dict] = {}
 
 
+def _remaining_ttl(expires_at: datetime | None) -> int | None:
+    """Return remaining seconds until expires_at (UTC), or None if no expiration."""
+    if expires_at is None:
+        return None
+    if expires_at.tzinfo is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+    else:
+        now = datetime.now(timezone.utc)
+    return int((expires_at - now).total_seconds())
+
+
+def _parse_cached_payload(raw: str) -> tuple[str, datetime | None]:
+    """Parse JSON cache payload; falls back gracefully for legacy plain-string entries."""
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and "url" in data:
+            exp_str = data.get("expires_at")
+            exp_dt = datetime.fromisoformat(exp_str) if exp_str else None
+            return data["url"], exp_dt
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return raw, None
+
+
 def _l1_get(short_code: str) -> str | None:
     """Check L1 in-process cache. Returns URL or None."""
     entry = _l1_cache.get(short_code)
     if entry and time.time() < entry["expires"]:
-        logger.debug("L1 cache HIT for %s", short_code)
-        return entry["url"]
+        rem = _remaining_ttl(entry.get("expires_at"))
+        if rem is None or rem > 0:
+            logger.debug("L1 cache HIT for %s", short_code)
+            return entry["url"]
     if entry:
         # Expired — remove it
         _l1_cache.pop(short_code, None)
     return None
 
 
-def _l1_set(short_code: str, url: str) -> None:
-    """Store in L1 cache with TTL. Evicts oldest if full."""
+def _l1_set(short_code: str, url: str, expires_at: datetime | None = None) -> None:
+    """Store in L1 cache with TTL capped by expires_at. Evicts oldest if full."""
+    rem = _remaining_ttl(expires_at)
+    if rem is not None and rem <= 0:
+        _l1_cache.pop(short_code, None)
+        return
+    ttl = min(L1_TTL, rem) if rem is not None else L1_TTL
     if len(_l1_cache) >= L1_MAX_SIZE:
         # Simple eviction: remove the oldest entry
         oldest_key = next(iter(_l1_cache))
         _l1_cache.pop(oldest_key, None)
-    _l1_cache[short_code] = {"url": url, "expires": time.time() + L1_TTL}
+    _l1_cache[short_code] = {
+        "url": url,
+        "expires": time.time() + ttl,
+        "expires_at": expires_at,
+    }
 
 
 def _l1_delete(short_code: str) -> None:
@@ -106,9 +143,15 @@ def get_cached_url(short_code: str) -> str | None:
     try:
         cached = _redis_client.get(f"url:{short_code}")
         if cached:
+            long_url, expires_at = _parse_cached_payload(cached)
+            rem = _remaining_ttl(expires_at)
+            if rem is not None and rem <= 0:
+                _redis_client.delete(f"url:{short_code}")
+                _l1_delete(short_code)
+                return None
             logger.debug("Redis cache HIT for %s", short_code)
-            _l1_set(short_code, cached)
-            return cached
+            _l1_set(short_code, long_url, expires_at)
+            return long_url
 
         logger.debug("Redis cache MISS for %s", short_code)
 
@@ -122,8 +165,14 @@ def get_cached_url(short_code: str) -> str | None:
             time.sleep(0.05)
             cached = _redis_client.get(f"url:{short_code}")
             if cached:
-                _l1_set(short_code, cached)
-                return cached
+                long_url, expires_at = _parse_cached_payload(cached)
+                rem = _remaining_ttl(expires_at)
+                if rem is not None and rem <= 0:
+                    _redis_client.delete(f"url:{short_code}")
+                    _l1_delete(short_code)
+                    return None
+                _l1_set(short_code, long_url, expires_at)
+                return long_url
 
         # Return None — caller will fetch from DB and call set_cached_url()
         return None
@@ -133,21 +182,36 @@ def get_cached_url(short_code: str) -> str | None:
         return None
 
 
-def set_cached_url(short_code: str, long_url: str) -> None:
-    """Store URL in Redis (L2) and L1 cache. Used after DB fetch."""
+def set_cached_url(
+    short_code: str,
+    long_url: str,
+    expires_at: datetime | None = None,
+) -> None:
+    """Store URL in Redis (L2) and L1 cache with TTL capped by expires_at."""
+    rem = _remaining_ttl(expires_at)
+    if rem is not None and rem <= 0:
+        delete_cached_url(short_code)
+        return
+
     # Always set L1
-    _l1_set(short_code, long_url)
+    _l1_set(short_code, long_url, expires_at)
 
     if not _redis_client:
         return
 
+    ttl = min(CACHE_TTL, rem) if rem is not None else CACHE_TTL
+    payload = json.dumps({
+        "url": long_url,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+    })
+
     try:
-        _redis_client.set(f"url:{short_code}", long_url, ex=CACHE_TTL)
+        _redis_client.set(f"url:{short_code}", payload, ex=ttl)
 
         # Release stampede lock if we hold it
         _redis_client.delete(f"lock:{short_code}")
 
-        logger.debug("Cached %s in Redis (TTL=%ds)", short_code, CACHE_TTL)
+        logger.debug("Cached %s in Redis (TTL=%ds)", short_code, ttl)
     except Exception as e:
         logger.warning("Redis error during SET for %s: %s", short_code, e)
 

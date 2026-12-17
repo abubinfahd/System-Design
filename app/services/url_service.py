@@ -139,7 +139,7 @@ def create_short_url(db: Session, url_in: schemas.URLCreate, idempotency_key: st
         db.commit()
 
         # Populate Redis cache for the new short code (M5)
-        cache.set_cached_url(db_url.short_code, db_url.long_url)
+        cache.set_cached_url(db_url.short_code, db_url.long_url, expires_at=db_url.expires_at)
         logger.info("Created short URL: %s → %s", db_url.short_code, db_url.long_url[:80])
 
         return response_data
@@ -180,7 +180,7 @@ def get_original_url(db: Session, short_code: str) -> str:
         raise APIException(status_code=410, code="EXPIRED", message="The short URL has expired")
 
     # Step 3: Populate cache
-    cache.set_cached_url(short_code, db_url.long_url)
+    cache.set_cached_url(short_code, db_url.long_url, expires_at=db_url.expires_at)
 
     # Step 4: Track the click
     _track_click(db, short_code)
