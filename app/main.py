@@ -13,7 +13,9 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from sqlalchemy import text
 from app.db.database import engine, Base
+from app.db import models  # noqa: F401 — ensure all models are registered on Base.metadata
 from app.api import routes
 from app.api.health import health_router
 from app.core.errors import register_exception_handlers
@@ -28,8 +30,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger("url_shortener")
 
-# ── Database Initialization ────────────────────────────────
-Base.metadata.create_all(bind=engine)
+# ── Database Initialization (Advisory-Locked) ──────────────
+_SCHEMA_INIT_LOCK_ID = 847291
+
+
+def _init_database() -> None:
+    """
+    Create tables/indexes safely across multiple Gunicorn workers and replicas.
+    Uses a PostgreSQL advisory lock to prevent concurrent DDL race conditions.
+    """
+    if engine.dialect.name == "postgresql":
+        with engine.connect() as conn:
+            conn.execute(text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": _SCHEMA_INIT_LOCK_ID})
+            try:
+                Base.metadata.create_all(bind=conn)
+                conn.commit()
+            finally:
+                conn.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": _SCHEMA_INIT_LOCK_ID})
+                conn.commit()
+    else:
+        Base.metadata.create_all(bind=engine)
 
 
 # ── Application Lifespan ───────────────────────────────────
@@ -37,11 +57,14 @@ Base.metadata.create_all(bind=engine)
 async def lifespan(app: FastAPI):
     """
     Manages startup and shutdown lifecycle:
-    - Startup: connect Redis, start aggregation job
+    - Startup: initialize schema safely, connect Redis, start aggregation job
     - Shutdown: cancel aggregation, close Redis
     """
     # Startup
     logger.info("🚀 Starting Mini URL Shortener...")
+
+    # Initialize database schema under advisory lock (prevents multi-worker DDL race)
+    await asyncio.to_thread(_init_database)
 
     # Initialize Redis (M5)
     init_redis()
