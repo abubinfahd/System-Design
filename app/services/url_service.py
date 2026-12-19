@@ -31,6 +31,24 @@ BASE62 = string.digits + string.ascii_letters
 # Known suspicious domains (placeholder — extend as needed)
 SUSPICIOUS_DOMAINS = {"bit.ly", "tinyurl.com"}
 
+# Paths reserved by API routes and system endpoints (compared case-insensitively)
+RESERVED_ALIASES = {
+    "health",
+    "docs",
+    "redoc",
+    "openapi",
+    "openapi.json",
+    "v1",
+    "shorten",
+    "analytics",
+    "api",
+    "admin",
+    "metrics",
+    "static",
+    "favicon",
+    "robots",
+}
+
 
 def encode_base62(num: int) -> str:
     if num == 0:
@@ -95,6 +113,13 @@ def create_short_url(db: Session, url_in: schemas.URLCreate, idempotency_key: st
                 message="Custom alias must be 1-10 characters matching [a-zA-Z0-9_-] only",
             )
 
+        if url_in.custom_alias.lower() in RESERVED_ALIASES:
+            raise APIException(
+                status_code=400,
+                code="RESERVED_ALIAS",
+                message="This custom alias is reserved for system routes and cannot be used",
+            )
+
         # Check if alias is already taken (either as a short code or custom alias)
         existing = db.query(models.URL).filter(
             (models.URL.short_code == url_in.custom_alias) |
@@ -123,7 +148,10 @@ def create_short_url(db: Session, url_in: schemas.URLCreate, idempotency_key: st
         else:
             candidate_num = db_url.id
             candidate = encode_base62(candidate_num)
-            while db.query(models.URL.id).filter(models.URL.short_code == candidate).first():
+            while (
+                candidate.lower() in RESERVED_ALIASES
+                or db.query(models.URL.id).filter(models.URL.short_code == candidate).first()
+            ):
                 candidate_num += 1
                 candidate = encode_base62(candidate_num)
             db_url.short_code = candidate
@@ -160,7 +188,11 @@ def create_short_url(db: Session, url_in: schemas.URLCreate, idempotency_key: st
         if isinstance(e, APIException):
             raise e
         logger.error("URL creation failed: %s", e, exc_info=True)
-        raise APIException(status_code=500, code="INTERNAL_SERVER_ERROR", message=str(e))
+        raise APIException(
+            status_code=500,
+            code="INTERNAL_SERVER_ERROR",
+            message="An internal error occurred. Please try again later.",
+        )
 
 
 def get_original_url(short_code: str, background_tasks: BackgroundTasks | None = None) -> str:

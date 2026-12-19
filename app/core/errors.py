@@ -1,3 +1,4 @@
+import logging
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -84,6 +85,25 @@ def register_exception_handlers(app):
                 "error": {
                     "code": code,
                     "message": message
+                }
+            }
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception):
+        logging.getLogger("url_shortener.errors").error(
+            "Unhandled server error on %s %s: %s",
+            request.method,
+            request.url.path,
+            exc,
+            exc_info=True,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": {
+                    "code": "INTERNAL_SERVER_ERROR",
+                    "message": "An internal error occurred. Please try again later."
                 }
             }
         )
