@@ -10,10 +10,15 @@ router = APIRouter()
 
 # --- Legacy Endpoints for Backwards Compatibility ---
 
-@router.post("/shorten", response_model=schemas.URLResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/shorten",
+    response_model=schemas.URLResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_create_url)]
+)
 def shorten_url_legacy(url_in: schemas.URLCreate, db: Session = Depends(get_db)):
     """
-    Legacy endpoint to create a short URL.
+    Legacy endpoint to create a short URL (rate limited).
     """
     response_data = url_service.create_short_url(db, url_in)
     return response_data
