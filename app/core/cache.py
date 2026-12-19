@@ -12,6 +12,7 @@ import json
 import random
 import threading
 import time
+import uuid
 import logging
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -246,44 +247,61 @@ def delete_cached_url(short_code: str) -> None:
 
 # ── Redis-based Rate Limiting ──────────────────────────────
 
-def check_rate_limit(key: str, limit: int, window: int) -> bool:
+_RATE_LIMIT_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+local window_start = now - window
+
+redis.call("ZREMRANGEBYSCORE", key, 0, window_start)
+local current = redis.call("ZCARD", key)
+if current >= limit then
+    return 1
+end
+redis.call("ZADD", key, now, member)
+redis.call("EXPIRE", key, window)
+return 0
+"""
+
+
+def check_rate_limit(key: str, limit: int, window: int) -> bool | None:
     """
-    Redis-based sliding window rate limiter.
-    Returns True if rate limit is exceeded.
-    Works across multiple workers/instances.
-    Falls back to allowing the request if Redis is unavailable.
+    Atomic Redis-based sliding window rate limiter (Lua script).
+
+    Returns:
+        True  -> rate limit exceeded (request NOT recorded in window)
+        False -> request allowed (atomically recorded with unique member)
+        None  -> Redis unavailable or error (caller should use local fallback)
     """
     if not _redis_client:
-        return False  # If Redis is down, don't block requests
+        return None
 
     try:
-        pipe = _redis_client.pipeline()
         now = time.time()
-        window_start = now - window
-
         redis_key = f"ratelimit:{key}"
+        member = f"{now:.6f}:{uuid.uuid4().hex}"
 
-        # Remove old entries outside the window
-        pipe.zremrangebyscore(redis_key, 0, window_start)
-        # Add current request timestamp
-        pipe.zadd(redis_key, {str(now): now})
-        # Count requests in window
-        pipe.zcard(redis_key)
-        # Set expiry on the key
-        pipe.expire(redis_key, window)
+        result = _redis_client.eval(
+            _RATE_LIMIT_LUA,
+            1,
+            redis_key,
+            str(now),
+            str(window),
+            str(limit),
+            member,
+        )
 
-        results = pipe.execute()
-        request_count = results[2]
-
-        if request_count > limit:
-            logger.info("Rate limit exceeded for %s: %d/%d in %ds", key, request_count, limit, window)
+        if result == 1:
+            logger.info("Rate limit exceeded for %s (limit=%d/%ds)", key, limit, window)
             return True
 
         return False
 
     except Exception as e:
-        logger.warning("Redis rate limit check failed: %s — allowing request", e)
-        return False
+        logger.warning("Redis rate limit check failed: %s — using fallback", e)
+        return None
 
 
 def is_redis_available() -> bool:
