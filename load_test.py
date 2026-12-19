@@ -42,25 +42,42 @@ def make_request(short_code):
         }
 
 def cleanup_db(short_code):
-    """Deletes the test short code and its clicks from the database using SQLAlchemy."""
+    """Deletes the test short code, its click_events, and cached/buffered entries."""
+    db = None
     try:
         from app.db.database import SessionLocal
-        from app.db.models import URL, Click
-        
+        from app.db.models import URL, ClickEvent
+        from app.core import cache
+
         db = SessionLocal()
         db_url = db.query(URL).filter(URL.short_code == short_code).first()
+        # Always remove click events associated with this short_code (no FK constraint)
+        deleted_clicks = db.query(ClickEvent).filter(ClickEvent.short_code == short_code).delete()
         if db_url:
-            # Delete clicks associated with this URL
-            db.query(Click).filter(Click.url_id == db_url.id).delete()
-            # Delete the URL itself
             db.delete(db_url)
             db.commit()
-            print(f"Cleanup successful: Removed test short_code '{short_code}' and its click records from the database.")
+            print(
+                f"Cleanup successful: Removed short_code '{short_code}' "
+                f"and {deleted_clicks} click_event record(s) from the database."
+            )
         else:
+            db.commit()
             print(f"Warning: Test short_code '{short_code}' not found in database.")
-        db.close()
+
+        # Invalidate L1/L2 cache and remove any buffered click count
+        cache.delete_cached_url(short_code)
+        if cache._redis_client:
+            try:
+                cache._redis_client.hdel("clicks:buffer", short_code)
+            except Exception as redis_err:
+                print(f"Warning: Failed to clear buffered clicks from Redis: {redis_err}")
     except Exception as e:
+        if db is not None:
+            db.rollback()
         print(f"Warning: Failed to cleanup database: {e}")
+    finally:
+        if db is not None:
+            db.close()
 
 def run_load_test():
     print(f"Checking if server is running at {BASE_URL}...")
@@ -90,10 +107,20 @@ def run_load_test():
     success_count = sum(1 for r in results if r["success"])
     fail_count = TOTAL_REQUESTS - success_count
     
-    latencies = [r["latency"] for r in results]
+    latencies = sorted(r["latency"] for r in results)
     avg_latency = sum(latencies) / len(latencies) if latencies else 0
-    max_latency = max(latencies) if latencies else 0
-    min_latency = min(latencies) if latencies else 0
+    max_latency = latencies[-1] if latencies else 0
+    min_latency = latencies[0] if latencies else 0
+
+    def percentile(values, pct):
+        if not values:
+            return 0.0
+        idx = min(len(values) - 1, int(round((pct / 100.0) * (len(values) - 1))))
+        return values[idx]
+
+    p50_latency = percentile(latencies, 50)
+    p95_latency = percentile(latencies, 95)
+    p99_latency = percentile(latencies, 99)
     requests_per_sec = TOTAL_REQUESTS / total_time if total_time > 0 else 0
 
     # Format the report
@@ -111,6 +138,9 @@ def run_load_test():
         "---------------------------------------\n"
         f"Average Latency:     {avg_latency:.2f} ms\n"
         f"Minimum Latency:     {min_latency:.2f} ms\n"
+        f"p50 Latency:         {p50_latency:.2f} ms\n"
+        f"p95 Latency:         {p95_latency:.2f} ms\n"
+        f"p99 Latency:         {p99_latency:.2f} ms\n"
         f"Maximum Latency:     {max_latency:.2f} ms\n"
         "=======================================\n"
     )
